@@ -1,6 +1,8 @@
 package ssatr.device;
 
+import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * TASK PERIODIC, cu perioada T = periodMs: fiecare job citește senzorul și
@@ -15,14 +17,14 @@ public class PeriodicTelemetryTask implements Runnable {
     private final String deviceId;
     private final TemperatureSensor sensor;
     private final MqttConnection mqtt;
-    private final BlockingQueue<Double> alarmEvents;
+    private final BlockingQueue<double[]> alarmEvents;
 
     // volatile: sunt citite aici, dar modificate de taskul aperiodic (alt thread)
     private volatile long periodMs = 2000;
     private volatile double threshold = 28.0;
 
     public PeriodicTelemetryTask(String deviceId, TemperatureSensor sensor, MqttConnection mqtt,
-                                 BlockingQueue<Double> alarmEvents) {
+                                 BlockingQueue<double[]> alarmEvents) {
         this.deviceId = deviceId;
         this.sensor = sensor;
         this.mqtt = mqtt;
@@ -47,6 +49,33 @@ public class PeriodicTelemetryTask implements Runnable {
         //
         // periodMs se poate schimba în timpul rulării (comanda SET_INTERVAL),
         // deci citiți-l la fiecare job.
+
+        // r_0: prima eliberare; grila se calculează pe timp monoton
+        long nextRelease = System.nanoTime();
+        int k = 0;
+
+        while (!Thread.currentThread().isInterrupted()) {
+            long start = System.nanoTime();
+            double latenessMs = (start - nextRelease) / 1e6;
+
+            // jobul k
+            double t = sensor.read();
+            double thr = threshold;
+            String msg = String.format(Locale.US, "%s;%d;%.2f", deviceId, System.currentTimeMillis(), t);
+            mqtt.publish(Config.telemetryTopic(deviceId), msg);
+            if (t > thr) {
+                alarmEvents.offer(new double[] { t, thr });   // nu blochează taskul periodic
+            }
+            System.out.printf(Locale.US, "[periodic] job #%d L=%.3f ms T=%d ms -> %s%n", k++, latenessMs, periodMs, msg);
+
+            // așteptare absolută: r_{k+1} = r_k + T (T citit la fiecare job)
+            nextRelease += periodMs * 1_000_000L;
+            long remaining;
+            while ((remaining = nextRelease - System.nanoTime()) > 0) {
+                LockSupport.parkNanos(remaining);
+                if (Thread.currentThread().isInterrupted()) return;
+            }
+        }
     }
 
     public void setPeriodMs(long periodMs) {

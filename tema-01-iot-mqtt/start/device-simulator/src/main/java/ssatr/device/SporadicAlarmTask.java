@@ -1,5 +1,6 @@
 package ssatr.device;
 
+import java.util.Locale;
 import java.util.concurrent.BlockingQueue;
 
 /**
@@ -17,9 +18,9 @@ public class SporadicAlarmTask implements Runnable {
 
     private final String deviceId;
     private final MqttConnection mqtt;
-    private final BlockingQueue<Double> alarmEvents;
+    private final BlockingQueue<double[]> alarmEvents;
 
-    public SporadicAlarmTask(String deviceId, MqttConnection mqtt, BlockingQueue<Double> alarmEvents) {
+    public SporadicAlarmTask(String deviceId, MqttConnection mqtt, BlockingQueue<double[]> alarmEvents) {
         this.deviceId = deviceId;
         this.mqtt = mqtt;
         this.alarmEvents = alarmEvents;
@@ -37,5 +38,29 @@ public class SporadicAlarmTask implements Runnable {
         //      citit din PeriodicTelemetryTask; alegeți și justificați în raport)
         //
         // Vezi exemplul exemple/01-taskuri/.../SporadicTaskExample.java
+        long lastReleaseNs = 0;
+        boolean first = true;
+        try {
+            while (true) {
+                double[] ev = alarmEvents.take();
+                long arrival = System.nanoTime();
+                long sinceMs = (arrival - lastReleaseNs) / 1_000_000;
+
+                if (!first && sinceMs < MIN_INTERARRIVAL_MS) {
+                    System.out.printf(Locale.US, "[sporadic] RESPINS: %.2f > %.2f, la %d ms după ultima alarmă (min %d ms)%n",
+                            ev[0], ev[1], sinceMs, MIN_INTERARRIVAL_MS);
+                    continue;
+                }
+                first = false;
+                lastReleaseNs = arrival;
+
+                String msg = String.format(Locale.US, "%s;%d;%.2f;%.2f", deviceId, System.currentTimeMillis(), ev[0], ev[1]);
+                mqtt.publish(Config.alarmTopic(deviceId), msg);
+                long responseMs = (System.nanoTime() - arrival) / 1_000_000;
+                System.out.println("[sporadic] ALARMĂ publicată: " + msg + " (R = " + responseMs + " ms)");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 }
